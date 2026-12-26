@@ -1,0 +1,216 @@
+name: Benchmark (Cargo / LLVM)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bench-llvm:
+    name: llvm / ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-latest
+            family: linux
+          - label: linux-arm64
+            os: ubuntu-24.04-arm
+            family: linux
+          - label: windows-x86_64
+            os: windows-latest
+            family: windows
+          - label: windows-arm64
+            os: windows-11-arm
+            family: windows
+          - label: macos-arm64
+            os: macos-latest
+            family: macos
+          - label: macos-x86_64
+            os: macos-15-intel
+            family: macos
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - name: Record system info (Unix)
+        if: matrix.family != 'windows'
+        shell: bash
+        run: |
+          mkdir -p out/profiles
+          {
+            echo "=== DATE ==="
+            date -u
+            echo "=== UNAME ==="
+            uname -a
+            echo "=== RUST ==="
+            rustc -vV
+            cargo --version
+            echo "=== CPU / RAM / FS ==="
+            if [ "${{ matrix.family }}" = "linux" ]; then
+              lscpu || true
+              free -h || true
+              df -Th . || true
+              mount | head -n 20 || true
+              gcc --version | head -n 2 || true
+            else
+              sw_vers || true
+              sysctl -n machdep.cpu.brand_string hw.memsize hw.ncpu hw.physicalcpu hw.logicalcpu || true
+              df -h . || true
+              mount | head -n 20 || true
+              clang --version | head -n 2 || true
+            fi
+          } > out/sysinfo.txt 2>&1
+          cat out/sysinfo.txt
+
+      - name: Record system info (Windows)
+        if: matrix.family == 'windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out/profiles | Out-Null
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1 Name, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed
+          $os = Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber, OSArchitecture, TotalVisibleMemorySize
+          $vol = Get-Volume -DriveLetter (Get-Location).Drive.Name
+          $info = @(
+            "=== DATE ===", (Get-Date).ToUniversalTime().ToString("o"),
+            "=== RUST ===", (rustc -vV | Out-String), (cargo --version),
+            "=== OS ===", ($os | Format-List | Out-String),
+            "=== CPU ===", ($cpu | Format-List | Out-String),
+            "=== DISK ===", ($vol | Select-Object DriveLetter, FileSystem, Size, SizeRemaining | Format-List | Out-String),
+            "=== DEFENDER ===", (try { (Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled | Format-List | Out-String) } catch { "unavailable" })
+          ) -join "`n"
+          $info | Set-Content -Path out/sysinfo.txt -Encoding UTF8
+          Get-Content out/sysinfo.txt
+
+      - name: Build release binary with SQLite math functions (Unix)
+        if: matrix.family != 'windows'
+        shell: bash
+        env:
+          LIBSQLITE3_FLAGS: "-DSQLITE_ENABLE_MATH_FUNCTIONS"
+        run: |
+          cargo clean
+          START_NS=$(date +%s%N)
+          cargo build --release --locked 2>&1 | tee out/build.log
+          END_NS=$(date +%s%N)
+          BUILD_MS=$(python3 -c "print(round(($END_NS - $START_NS)/1e6, 2))")
+          BIN_BYTES=$(wc -c < target/release/frequency-score-bench | tr -d ' ')
+          python3 - <<PY
+          import json
+          json.dump({
+            "label": "${{ matrix.label }}",
+            "backend": "llvm",
+            "cold_build_ms": float("${BUILD_MS}"),
+            "warm_build_ms": None,
+            "binary_bytes": int("${BIN_BYTES}"),
+            "build_status": "ok"
+          }, open("out/build_meta.json", "w"), indent=2)
+          PY
+          cat out/build_meta.json
+
+      - name: Build release binary with SQLite math functions (Windows)
+        if: matrix.family == 'windows'
+        shell: pwsh
+        env:
+          LIBSQLITE3_FLAGS: "-DSQLITE_ENABLE_MATH_FUNCTIONS"
+        run: |
+          cargo clean
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          cargo build --release --locked 2>&1 | Tee-Object -FilePath out/build.log
+          $sw.Stop()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bin = Get-Item target/release/frequency-score-bench.exe
+          $pdb = Test-Path target/release/frequency_score_bench.pdb
+          @{
+            label = "${{ matrix.label }}"
+            backend = "llvm"
+            cold_build_ms = [math]::Round($sw.Elapsed.TotalMilliseconds, 2)
+            warm_build_ms = $null
+            binary_bytes = $bin.Length
+            pdb_present = $pdb
+            build_status = "ok"
+          } | ConvertTo-Json | Set-Content -Path out/build_meta.json -Encoding UTF8
+          Get-Content out/build_meta.json
+
+      - name: Run full benchmark suite (Unix)
+        if: matrix.family != 'windows'
+        shell: bash
+        run: |
+          ./target/release/frequency-score-bench \
+            --sizes 0,1000,10000,50000 \
+            --iters 20 \
+            --backend llvm \
+            --suite all \
+            --work-dir target/bench_dbs \
+            --json out/report.json 2>&1 | tee out/stdout.txt
+
+      - name: Run full benchmark suite (Windows)
+        if: matrix.family == 'windows'
+        shell: pwsh
+        run: |
+          ./target/release/frequency-score-bench.exe `
+            --sizes 0,1000,10000,50000 `
+            --iters 20 `
+            --backend llvm `
+            --suite all `
+            --work-dir target/bench_dbs `
+            --json out/report.json 2>&1 | Tee-Object -FilePath out/stdout.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Capture CPU profiles (macOS /usr/bin/sample)
+        if: matrix.family == 'macos'
+        shell: bash
+        run: |
+          profile_one() {
+            local name=$1 size=$2 iters=$3
+            ./target/release/frequency-score-bench --sizes "$size" --profile "$name" --profile-iters "$iters" --work-dir target/prof_dbs > "out/profiles/${name}_${size}.stderr" 2>&1 &
+            local pid=$!
+            for _ in $(seq 1 120); do
+              if grep -q "PROFILE pid=" "out/profiles/${name}_${size}.stderr" 2>/dev/null; then
+                break
+              fi
+              sleep 0.2
+            done
+            sleep 0.2
+            /usr/bin/sample "$pid" 2 1 -mayDie -file "out/profiles/${name}_${size}.sample.txt" >/dev/null 2>&1 || true
+            wait "$pid" || true
+          }
+          profile_one a2a 10000 50
+          profile_one a2c 10000 60
+          profile_one b5 10000 700
+          profile_one c1 10000 1800
+          profile_one c2 10000 2200
+          profile_one c3 50000 5000
+
+      - name: Capture profiler metrics (Linux time / perf if permitted)
+        if: matrix.family == 'linux'
+        shell: bash
+        run: |
+          for pair in "a2a:10000:40" "a2c:10000:50" "c2:10000:1500" "c3:50000:4000"; do
+            IFS=':' read -r name size iters <<< "$pair"
+            if command -v /usr/bin/time >/dev/null 2>&1; then
+              /usr/bin/time -v ./target/release/frequency-score-bench --sizes "$size" --profile "$name" --profile-iters "$iters" --work-dir target/prof_dbs > "out/profiles/${name}_${size}.time.txt" 2>&1 || true
+            fi
+            if command -v perf >/dev/null 2>&1; then
+              perf stat -d ./target/release/frequency-score-bench --sizes "$size" --profile "$name" --profile-iters "$iters" --work-dir target/prof_dbs > "out/profiles/${name}_${size}.perf.txt" 2>&1 || echo "perf restricted" >> "out/profiles/${name}_${size}.perf.txt"
+            fi
+          done
+
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-llvm-${{ matrix.label }}
+          path: out/
+          retention-days: 30

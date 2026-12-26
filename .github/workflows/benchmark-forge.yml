@@ -1,0 +1,268 @@
+name: Benchmark (0xtlt/forge)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bench-forge:
+    name: forge / ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-latest
+            family: linux
+            supported: true
+          - label: linux-arm64
+            os: ubuntu-24.04-arm
+            family: linux
+            supported: true
+          - label: windows-x86_64
+            os: windows-latest
+            family: windows
+            supported: true
+          - label: macos-arm64
+            os: macos-latest
+            family: macos
+            supported: true
+          - label: macos-x86_64
+            os: macos-15-intel
+            family: macos
+            supported: false
+          - label: windows-arm64
+            os: windows-11-arm
+            family: windows
+            supported: false
+
+    steps:
+      - name: Record unsupported Forge host binary (v0.2.4)
+        if: ${{ !matrix.supported }}
+        shell: bash
+        run: |
+          mkdir -p out
+          cat > out/build_meta.json <<EOF
+          {
+            "label": "${{ matrix.label }}",
+            "backend": "forge",
+            "build_status": "unsupported_no_prebuilt_host_archive",
+            "detail": "0xtlt/forge v0.2.4 publishes prebuilt archives only for aarch64-apple-darwin, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, and x86_64-pc-windows-msvc."
+          }
+          EOF
+          cat out/build_meta.json
+
+      - name: Checkout
+        if: ${{ matrix.supported }}
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.100.1
+        if: ${{ matrix.supported }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - name: Restore Forge store cache
+        if: ${{ matrix.supported }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.forge/store
+          key: forge-store-${{ matrix.label }}-1.100.1-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            forge-store-${{ matrix.label }}-1.100.1-
+
+      - name: Install 0xtlt/forge (Unix)
+        if: ${{ matrix.supported && matrix.family != 'windows' }}
+        shell: bash
+        run: |
+          mkdir -p out/profiles
+          curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh
+          echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
+          "$HOME/.forge/bin/forge" --version 2>&1 | tee out/forge_version.txt
+          "$HOME/.forge/bin/forge" doctor 2>&1 | tee out/forge_doctor.txt || true
+
+      - name: Install 0xtlt/forge (Windows)
+        if: ${{ matrix.supported && matrix.family == 'windows' }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out/profiles | Out-Null
+          $env:FORGE_EXPERIMENTAL_WINDOWS = '1'
+          irm https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1 | iex
+          "$env:USERPROFILE\.forge\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$env:USERPROFILE\.forge\bin\forge.exe" --version 2>&1 | Tee-Object -FilePath out/forge_version.txt
+          & "$env:USERPROFILE\.forge\bin\forge.exe" doctor 2>&1 | Tee-Object -FilePath out/forge_doctor.txt
+
+      - name: Record system info (Unix)
+        if: ${{ matrix.supported && matrix.family != 'windows' }}
+        shell: bash
+        run: |
+          {
+            date -u
+            uname -a
+            rustc -vV
+            if [ "${{ matrix.family }}" = "linux" ]; then
+              lscpu || true
+              free -h || true
+              df -Th . || true
+            else
+              sw_vers || true
+              sysctl -n machdep.cpu.brand_string hw.memsize hw.ncpu || true
+              df -h . || true
+            fi
+          } > out/sysinfo.txt 2>&1
+
+      - name: Record system info (Windows)
+        if: ${{ matrix.supported && matrix.family == 'windows' }}
+        shell: pwsh
+        run: |
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1 Name, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed
+          $os = Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber, OSArchitecture, TotalVisibleMemorySize
+          @(
+            (Get-Date).ToUniversalTime().ToString("o"),
+            (rustc -vV | Out-String),
+            ($os | Format-List | Out-String),
+            ($cpu | Format-List | Out-String)
+          ) -join "`n" | Set-Content -Path out/sysinfo.txt -Encoding UTF8
+
+      - name: Build with Forge (cold store + warm store, Unix)
+        id: forge_build_unix
+        if: ${{ matrix.supported && matrix.family != 'windows' }}
+        shell: bash
+        env:
+          FORGE_NO_LLVM_FALLBACK: "1"
+          LIBSQLITE3_FLAGS: "-DSQLITE_ENABLE_MATH_FUNCTIONS"
+        run: |
+          set -o pipefail
+          rm -rf target ~/.forge/store
+          START_NS=$(date +%s%N)
+          if forge +1.100.1 build --release --locked 2>&1 | tee out/build_cold.log; then
+            END_NS=$(date +%s%N)
+            COLD_MS=$(python3 -c "print(round(($END_NS - $START_NS)/1e6, 2))")
+            # Warm store rebuild with fresh target/
+            rm -rf target
+            W_START=$(date +%s%N)
+            forge +1.100.1 build --release --locked 2>&1 | tee out/build_warm.log
+            W_END=$(date +%s%N)
+            WARM_MS=$(python3 -c "print(round(($W_END - $W_START)/1e6, 2))")
+            BIN_BYTES=$(wc -c < target/release/frequency-score-bench | tr -d ' ')
+            forge +1.100.1 size --release --crates > out/forge_size.txt 2>&1 || true
+            python3 - <<PY
+          import json
+          json.dump({
+            "label": "${{ matrix.label }}",
+            "backend": "forge",
+            "cold_build_ms": float("${COLD_MS}"),
+            "warm_build_ms": float("${WARM_MS}"),
+            "binary_bytes": int("${BIN_BYTES}"),
+            "build_status": "ok",
+            "no_llvm_fallback": True
+          }, open("out/build_meta.json", "w"), indent=2)
+          PY
+            echo "status=ok" >> "$GITHUB_OUTPUT"
+          else
+            python3 - <<PY
+          import json
+          json.dump({
+            "label": "${{ matrix.label }}",
+            "backend": "forge",
+            "cold_build_ms": None,
+            "warm_build_ms": None,
+            "binary_bytes": None,
+            "build_status": "failed_with_no_llvm_fallback",
+            "no_llvm_fallback": True
+          }, open("out/build_meta.json", "w"), indent=2)
+          PY
+            echo "status=failed" >> "$GITHUB_OUTPUT"
+          fi
+          cat out/build_meta.json
+
+      - name: Build with Forge (cold store + warm store, Windows)
+        id: forge_build_win
+        if: ${{ matrix.supported && matrix.family == 'windows' }}
+        shell: pwsh
+        env:
+          FORGE_EXPERIMENTAL_WINDOWS: "1"
+          FORGE_NO_LLVM_FALLBACK: "1"
+          LIBSQLITE3_FLAGS: "-DSQLITE_ENABLE_MATH_FUNCTIONS"
+        run: |
+          if (Test-Path target) { Remove-Item -Recurse -Force target }
+          if (Test-Path "$env:USERPROFILE\.forge\store") { Remove-Item -Recurse -Force "$env:USERPROFILE\.forge\store" }
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          forge +1.100.1 build --release --locked 2>&1 | Tee-Object -FilePath out/build_cold.log
+          $sw.Stop()
+          if ($LASTEXITCODE -eq 0) {
+            $coldMs = [math]::Round($sw.Elapsed.TotalMilliseconds, 2)
+            Remove-Item -Recurse -Force target
+            $sw2 = [System.Diagnostics.Stopwatch]::StartNew()
+            forge +1.100.1 build --release --locked 2>&1 | Tee-Object -FilePath out/build_warm.log
+            $sw2.Stop()
+            $warmMs = [math]::Round($sw2.Elapsed.TotalMilliseconds, 2)
+            $bin = Get-Item target/release/frequency-score-bench.exe
+            @{
+              label = "${{ matrix.label }}"
+              backend = "forge"
+              cold_build_ms = $coldMs
+              warm_build_ms = $warmMs
+              binary_bytes = $bin.Length
+              build_status = "ok"
+              no_llvm_fallback = $true
+            } | ConvertTo-Json | Set-Content -Path out/build_meta.json -Encoding UTF8
+            "status=ok" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            @{
+              label = "${{ matrix.label }}"
+              backend = "forge"
+              cold_build_ms = $null
+              warm_build_ms = $null
+              binary_bytes = $null
+              build_status = "failed_with_no_llvm_fallback"
+              no_llvm_fallback = $true
+            } | ConvertTo-Json | Set-Content -Path out/build_meta.json -Encoding UTF8
+            "status=failed" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+          Get-Content out/build_meta.json
+
+      - name: Run full benchmark suite (Forge, Unix)
+        if: ${{ matrix.supported && matrix.family != 'windows' && steps.forge_build_unix.outputs.status == 'ok' }}
+        shell: bash
+        run: |
+          ./target/release/frequency-score-bench \
+            --sizes 0,1000,10000,50000 \
+            --iters 20 \
+            --backend forge \
+            --suite all \
+            --work-dir target/bench_dbs \
+            --json out/report.json 2>&1 | tee out/stdout.txt
+
+      - name: Run full benchmark suite (Forge, Windows)
+        if: ${{ matrix.supported && matrix.family == 'windows' && steps.forge_build_win.outputs.status == 'ok' }}
+        shell: pwsh
+        run: |
+          ./target/release/frequency-score-bench.exe `
+            --sizes 0,1000,10000,50000 `
+            --iters 20 `
+            --backend forge `
+            --suite all `
+            --work-dir target/bench_dbs `
+            --json out/report.json 2>&1 | Tee-Object -FilePath out/stdout.txt
+
+      - name: Save Forge store cache (main branch)
+        if: ${{ matrix.supported && github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.forge/store
+          key: forge-store-${{ matrix.label }}-1.100.1-${{ hashFiles('**/Cargo.lock') }}-${{ github.run_id }}
+
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-forge-${{ matrix.label }}
+          path: out/
+          retention-days: 30
