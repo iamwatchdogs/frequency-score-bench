@@ -83,13 +83,18 @@ jobs:
           $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1 Name, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed
           $os = Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber, OSArchitecture, TotalVisibleMemorySize
           $vol = Get-Volume -DriveLetter (Get-Location).Drive.Name
+          $defender = try {
+            Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled | Format-List | Out-String
+          } catch {
+            "unavailable"
+          }
           $info = @(
             "=== DATE ===", (Get-Date).ToUniversalTime().ToString("o"),
             "=== RUST ===", (rustc -vV | Out-String), (cargo --version),
             "=== OS ===", ($os | Format-List | Out-String),
             "=== CPU ===", ($cpu | Format-List | Out-String),
             "=== DISK ===", ($vol | Select-Object DriveLetter, FileSystem, Size, SizeRemaining | Format-List | Out-String),
-            "=== DEFENDER ===", (try { (Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled | Format-List | Out-String) } catch { "unavailable" })
+            "=== DEFENDER ===", $defender
           ) -join "`n"
           $info | Set-Content -Path out/sysinfo.txt -Encoding UTF8
           Get-Content out/sysinfo.txt

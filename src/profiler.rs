@@ -162,10 +162,10 @@ impl ProcessMetrics {
         }
 
         let proc = unsafe { GetCurrentProcess() };
-        let mut creation = FILETIME::default();
-        let mut exit = FILETIME::default();
-        let mut kernel = FILETIME::default();
-        let mut user = FILETIME::default();
+        let mut creation: FILETIME = unsafe { std::mem::zeroed() };
+        let mut exit: FILETIME = unsafe { std::mem::zeroed() };
+        let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
+        let mut user: FILETIME = unsafe { std::mem::zeroed() };
         let (user_us, sys_us) = if unsafe {
             GetProcessTimes(proc, &mut creation, &mut exit, &mut kernel, &mut user)
         } != 0
@@ -175,10 +175,8 @@ impl ProcessMetrics {
             (0, 0)
         };
 
-        let mut pmc = PROCESS_MEMORY_COUNTERS {
-            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-            ..Default::default()
-        };
+        let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
         let (max_rss_bytes, page_faults) = if unsafe {
             GetProcessMemoryInfo(
                 proc,
